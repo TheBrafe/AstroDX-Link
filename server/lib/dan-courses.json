@@ -1,0 +1,26 @@
+[
+  {
+    "id": "advanced",
+    "label": "MASTER 上级",
+    "difficulty": "master",
+    "min": 13.5,
+    "max": 14.4,
+    "life": 300,
+    "heal": 20,
+    "great": 2,
+    "good": 2,
+    "miss": 5
+  },
+  {
+    "id": "super",
+    "label": "MASTER 超上级",
+    "difficulty": "master",
+    "min": 14.5,
+    "max": 14.9,
+    "life": 100,
+    "heal": 10,
+    "great": 2,
+    "good": 3,
+    "miss": 5
+  }
+]

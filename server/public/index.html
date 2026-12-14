@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ADX 联机 · 服务端</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --text:#1b1c1f; --dim:#6b7280; --line:#e3e6eb; --accent:#2f6fed; --ok:#12813f; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px; font:15px/1.6 -apple-system,"Segoe UI","Noto Sans SC",sans-serif; background:var(--bg); color:var(--text); }
+  .wrap { max-width: 940px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 18px; }
+  .card { background: var(--card); border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 2px rgba(16,24,40,.05); }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type=text], input[type=file] { padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; font-size: 14px; background:#fff; }
+  input[type=text] { flex: 1; min-width: 200px; }
+  button { padding: 9px 14px; border-radius: 9px; border: 1px solid var(--line); background:#fff; font-size: 14px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .stat { display:inline-block; margin-right:18px; font-size:13px; color:var(--dim); }
+  .stat b { color: var(--text); font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; }
+  .pill { display:inline-block; padding: 1px 8px; border-radius: 999px; background:#eef2ff; color:var(--accent); font-size:12px; }
+  .muted { color: var(--dim); font-size: 13px; }
+  code { background:#f1f3f5; padding: 1px 5px; border-radius: 5px; font-size: 13px; }
+  .ok { color: var(--ok); }
+  #msg { font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ADX 联机 · 服务端</h1>
+  <div class="sub">负责房间、谱面下发、结分。不参与游戏内判定。</div>
+
+  <div class="card">
+    <h2>运行状态</h2>
+    <div id="stats"><span class="stat">加载中…</span></div>
+    <div id="baseUrl" class="muted" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <h2>曲库 <span class="muted" id="chartCount"></span></h2>
+    <div class="row" style="margin-bottom:10px">
+      <input type="file" id="file" accept=".adx,.zip">
+      <button class="primary" id="upload">上传谱面包</button>
+      <button id="rescan">重新扫描</button>
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <input type="text" id="chartSearch" placeholder="搜索曲名 / 艺术家（曲库大时用这个）">
+    </div>
+    <div id="msg"></div>
+    <div id="charts"></div>
+  </div>
+
+  <div class="card">
+    <h2>自动开局脚本（宏）</h2>
+    <div class="muted" style="margin-bottom:8px">
+      客户端在「双方同时开局」那一刻拉起游戏，然后按这里点屏幕。
+      tap 用 0~1 的归一化坐标（x/宽、y/高），改完保存即可，客户端下一轮自动生效，不用重装 APK。
+    </div>
+    <textarea id="macro" spellcheck="false" style="width:100%;height:170px;font-family:ui-monospace,Consolas,monospace;font-size:13px;box-sizing:border-box"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="primary" id="saveMacro">保存脚本</button>
+      <button id="shotOnly">只截一张图看看</button>
+      <span id="macroMsg" class="muted"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>客户端回传的截图</h2>
+    <div class="muted" style="margin-bottom:8px">每轮开局后客户端会自动截图上传，用来看清游戏当前停在哪一步。</div>
+    <div id="shots" class="muted">暂无</div>
+  </div>
+
+  <div class="card">
+    <h2>房间</h2>
+    <div id="rooms" class="muted">暂无</div>
+  </div>
+
+  <div class="card">
+    <h2>最近对局</h2>
+    <div id="matches" class="muted">暂无</div>
+  </div>
+</div>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function getJson(url, options) {
+  const res = await fetch(url, options);
+  const text = await res.text();
+  try { return JSON.parse(text); } catch { throw new Error(text.slice(0, 200)); }
+}
+
+async function postJson(url, body) {
+  return getJson(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+async function loadHealth() {
+  const data = await getJson('/api/health');
+  $('#stats').innerHTML =
+    `<span class="stat"><b>${data.charts}</b> 谱面包</span>` +
+    `<span class="stat"><b>${data.rooms}</b> 房间</span>` +
+    `<span class="stat"><b>${Math.floor(data.uptime / 60)}</b> 分钟</span>`;
+}
+
+let allCharts = [];
+const MAX_ROWS = 300;
+
+async function loadCharts() {
+  const { charts } = await getJson('/api/charts');
+  allCharts = charts;
+  $('#chartCount').textContent = `（${charts.length}）`;
+  renderCharts();
+}
+
+function renderCharts() {
+  const query = ($('#chartSearch').value || '').trim().toLowerCase();
+  const filtered = query
+    ? allCharts.filter((c) => (c.title + ' ' + c.artist + ' ' + (c.source || '')).toLowerCase().includes(query))
+    : allCharts;
+
+  if (!allCharts.length) {
+    $('#charts').innerHTML = '<div class="muted">空：把含 maidata.txt + 音频的文件夹放进服务端 charts/，或上传 .adx。</div>';
+    return;
+  }
+
+  const rows = filtered.slice(0, MAX_ROWS).map((c) => `<tr><td>${esc(c.title)}</td><td class="muted">${esc(c.artist)}</td><td class="muted">${esc(c.source || '')}</td><td>${
+    (c.difficulties || []).map((d) => `${esc(d.label)}${d.level ? ' ' + esc(d.level) : ''}`).join(' · ')
+  }</td></tr>`).join('');
+
+  const more = filtered.length > MAX_ROWS
+    ? `<div class="muted" style="margin-top:8px">匹配 ${filtered.length} 首，只显示前 ${MAX_ROWS} 首，用搜索缩小范围</div>`
+    : '';
+
+  $('#charts').innerHTML = `<table><thead><tr><th>标题</th><th>艺术家</th><th>版本</th><th>难度</th></tr></thead><tbody>${rows}</tbody></table>${more}`;
+}
+
+async function loadRooms() {
+  try {
+    const data = await getJson('/api/rooms');
+    const rooms = data.rooms || [];
+    $('#rooms').innerHTML = rooms.length
+      ? `<table><thead><tr><th>房间</th><th>状态</th><th>模式</th><th>玩家</th></tr></thead><tbody>${
+          rooms.map((r) => `<tr><td><code>${esc(r.code)}</code></td><td><span class="pill">${esc(r.phase)}</span></td><td class="muted">${esc(r.seats ?? 0)}/${esc(r.maxSeats ?? 2)} 人 · ${esc(r.totalRounds ?? 0)} 首</td><td>${esc((r.players || []).join(' / '))}</td></tr>`).join('')
+        }</tbody></table>`
+      : '暂无';
+  } catch { $('#rooms').textContent = '暂无'; }
+}
+
+async function loadMatches() {
+  const data = await getJson('/api/matches?limit=10');
+  const list = data.matches || [];
+  if (!list.length) { $('#matches').textContent = '暂无'; return; }
+  $('#matches').innerHTML = `<table><thead><tr><th>时间</th><th>房间</th><th>曲目</th><th>结果</th></tr></thead><tbody>${
+    list.slice().reverse().map((m) => {
+      const entries = (m.result?.entries || []).map((e) => `${esc(e.name)} ${Number(e.achievement).toFixed(4)}%`).join(' · ');
+      return `<tr><td class="muted">${esc(new Date(m.at).toLocaleString())}</td><td><code>${esc(m.room)}</code></td><td>${esc(m.title)}</td><td>${entries}</td></tr>`;
+    }).join('')
+  }</tbody></table>`;
+}
+
+$('#upload').addEventListener('click', async () => {
+  const file = $('#file').files[0];
+  if (!file) { $('#msg').textContent = '先选一个 .adx 或 .zip'; return; }
+  $('#msg').className = 'muted';
+  $('#msg').textContent = `上传中… ${(file.size / 1048576).toFixed(1)} MB`;
+  try {
+    const res = await fetch(`/api/admin/upload?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    $('#msg').className = 'ok';
+    $('#msg').textContent = `已上传，曲库现有 ${data.charts.length} 个谱面包`;
+    await Promise.all([loadCharts(), loadHealth()]);
+  } catch (error) {
+    $('#msg').className = '';
+    $('#msg').style.color = '#b42318';
+    $('#msg').textContent = '上传失败：' + error.message;
+  }
+});
+
+$('#chartSearch').addEventListener('input', () => renderCharts());
+
+$('#rescan').addEventListener('click', async () => {
+  const data = await getJson('/api/admin/rescan', { method: 'POST' });
+  $('#msg').textContent = `重新扫描完成：${data.count} 个谱面包`;
+  await Promise.all([loadCharts(), loadHealth()]);
+});
+
+$('#baseUrl').textContent = '客户端填这个地址：' + location.origin;
+
+loadHealth().catch(() => {});
+loadCharts().catch(() => {});
+async function loadMacro() {
+  const { macro } = await getJson('/api/macro');
+  $('#macro').value = JSON.stringify(macro, null, 2);
+}
+
+async function loadShots() {
+  const { shots } = await getJson('/api/shots?limit=8');
+  if (!shots || !shots.length) {
+    $('#shots').innerHTML = '<span class="muted">还没有截图</span>';
+    return;
+  }
+  $('#shots').innerHTML = shots.map((item) =>
+    `<a href="/api/shots/${item.name}" target="_blank" style="display:inline-block;margin:0 8px 8px 0">`
+    + `<img src="/api/shots/${item.name}" style="height:150px;border:1px solid #ddd;border-radius:6px;display:block">`
+    + `<span class="muted" style="font-size:11px">${esc(item.name)}</span></a>`).join('');
+}
+
+$('#saveMacro').addEventListener('click', async () => {
+  try {
+    const macro = JSON.parse($('#macro').value);
+    await postJson('/api/macro', { macro });
+    $('#macroMsg').textContent = '已保存，客户端下一轮生效';
+    await loadMacro();
+  } catch (error) {
+    $('#macroMsg').textContent = '保存失败：' + error.message;
+  }
+});
+
+$('#shotOnly').addEventListener('click', async () => {
+  const macro = { enabled: true, leadMs: 4500, steps: [{ wait: 200, shot: true, label: 'hub' }] };
+  $('#macro').value = JSON.stringify(macro, null, 2);
+  await postJson('/api/macro', { macro });
+  $('#macroMsg').textContent = '已切到「只截图」，下一轮开局会回传一张主界面图';
+});
+
+loadMacro().catch(() => {});
+loadShots().catch(() => {});
+
+loadRooms().catch(() => {});
+loadMatches().catch(() => {});
+setInterval(() => { loadHealth().catch(() => {}); async function loadMacro() {
+  const { macro } = await getJson('/api/macro');
+  $('#macro').value = JSON.stringify(macro, null, 2);
+}
+
+async function loadShots() {
+  const { shots } = await getJson('/api/shots?limit=8');
+  if (!shots || !shots.length) {
+    $('#shots').innerHTML = '<span class="muted">还没有截图</span>';
+    return;
+  }
+  $('#shots').innerHTML = shots.map((item) =>
+    `<a href="/api/shots/${item.name}" target="_blank" style="display:inline-block;margin:0 8px 8px 0">`
+    + `<img src="/api/shots/${item.name}" style="height:150px;border:1px solid #ddd;border-radius:6px;display:block">`
+    + `<span class="muted" style="font-size:11px">${esc(item.name)}</span></a>`).join('');
+}
+
+$('#saveMacro').addEventListener('click', async () => {
+  try {
+    const macro = JSON.parse($('#macro').value);
+    await postJson('/api/macro', { macro });
+    $('#macroMsg').textContent = '已保存，客户端下一轮生效';
+    await loadMacro();
+  } catch (error) {
+    $('#macroMsg').textContent = '保存失败：' + error.message;
+  }
+});
+
+$('#shotOnly').addEventListener('click', async () => {
+  const macro = { enabled: true, leadMs: 4500, steps: [{ wait: 200, shot: true, label: 'hub' }] };
+  $('#macro').value = JSON.stringify(macro, null, 2);
+  await postJson('/api/macro', { macro });
+  $('#macroMsg').textContent = '已切到「只截图」，下一轮开局会回传一张主界面图';
+});
+
+loadMacro().catch(() => {});
+loadShots().catch(() => {});
+
+loadRooms().catch(() => {}); }, 5000);
+</script>
+</body>
+</html>
