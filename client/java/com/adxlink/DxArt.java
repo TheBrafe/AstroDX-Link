@@ -13,7 +13,6 @@ import java.io.InputStream;
 
 final class DxArt {
     static final String[] PARTNERS = {"UI_Chara_000101", "UI_Chara_000304", "UI_Chara_000392"};
-    static final String[] PARTNER_LABELS = {"蓝环搭档", "红衣搭档", "绿环搭档"};
     private static final double[] THRESHOLDS = {100.5, 100, 99.5, 99, 98, 97, 94, 90, 80, 75, 70, 60, 50};
     private static final String[] GRADES = {"SSSp", "SSS", "SSp", "SS", "Sp", "S", "AAA", "AA", "A", "BBB", "BB", "B", "C", "D"};
     private static final LruCache<String, Bitmap> cache = new LruCache<>(32);
@@ -51,29 +50,70 @@ final class DxArt {
         return id >= 0 && id < PARTNERS.length ? id : 0;
     }
 
-    static void selectPartner(Context c, Runnable refresh) {
+    static LinearLayout partnerPicker(Context c, Runnable refresh) {
+        LinearLayout picker = row(c);
+        picker.setBackground(UiKit.surface(c, UiKit.ACCENT, true, 24));
+        picker.setPadding(UiKit.dp(c,5), UiKit.dp(c,3), UiKit.dp(c,11), UiKit.dp(c,5));
+        picker.addView(image(c, PARTNERS[partner(c)], null, 40, 40));
+        TextView swap = UiKit.text(c, "⇄", 21, UiKit.ACCENT, true);
+        swap.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        picker.addView(swap);
+        picker.setContentDescription("更换搭档");
+        picker.setFocusable(true);
+        picker.setOnClickListener(v -> selectPartner(c, refresh));
+        return picker;
+    }
+
+    private static void selectPartner(Context c, Runnable refresh) {
+        android.app.Dialog dialog = new android.app.Dialog(c);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        LinearLayout panel = new LinearLayout(c);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(UiKit.rounded(0xfff5faff,UiKit.dp(c,24)));
+        int pad = UiKit.dp(c,12);
+        panel.setPadding(pad,pad,pad,pad);
         LinearLayout choices = row(c);
-        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(c).setTitle("选择搭档")
-                .setView(choices).setNegativeButton("返回", null).create();
+        panel.addView(choices,new LinearLayout.LayoutParams(-1,-2));
         for (int i = 0; i < PARTNERS.length; i++) {
             final int choice = i;
             boolean selected = i == partner(c);
-            LinearLayout tile = new LinearLayout(c);
-            tile.setOrientation(LinearLayout.VERTICAL);
-            tile.setGravity(Gravity.CENTER);
-            tile.addView(image(c, PARTNERS[i], null, 76, 72));
+            android.widget.FrameLayout tile = new android.widget.FrameLayout(c);
             tile.setSelected(selected);
-            tile.setContentDescription(PARTNER_LABELS[i]);
-            tile.setBackground(UiKit.rounded(selected ? 0xFFD5EEFF : UiKit.CARD, UiKit.dp(c, 10)));
             tile.setFocusable(true);
+            tile.setContentDescription("搭档 " + (i+1));
+            tile.setBackground(UiKit.surface(c,UiKit.ACCENT,!selected,18));
+            tile.addView(image(c,PARTNERS[i],null,92,104),
+                    new android.widget.FrameLayout.LayoutParams(-1,UiKit.dp(c,112),Gravity.CENTER));
+            if (selected) {
+                TextView check = UiKit.text(c,"✓",15,0xff153c82,true);
+                check.setGravity(Gravity.CENTER);
+                check.setBackground(UiKit.rounded(0xffffdf62,UiKit.dp(c,14)));
+                int size = UiKit.dp(c,24);
+                android.widget.FrameLayout.LayoutParams badge = new android.widget.FrameLayout.LayoutParams(
+                        size,size,Gravity.END|Gravity.TOP);
+                badge.topMargin = badge.rightMargin = UiKit.dp(c,5);
+                tile.addView(check,badge);
+            }
             tile.setOnClickListener(v -> {
-                c.getSharedPreferences("dx-appearance", Context.MODE_PRIVATE).edit().putInt("partner", choice).apply();
                 dialog.dismiss();
+                if (selected) return;
+                c.getSharedPreferences("dx-appearance",Context.MODE_PRIVATE).edit().putInt("partner",choice).apply();
                 refresh.run();
             });
-            choices.addView(tile, new LinearLayout.LayoutParams(0, -2, 1));
+            LinearLayout.LayoutParams item = new LinearLayout.LayoutParams(0,-2,1);
+            item.leftMargin = item.rightMargin = UiKit.dp(c,4);
+            choices.addView(tile,item);
         }
+        UiKit.gap(c,panel,10);
+        android.widget.Button back = UiKit.ghost(c,"返回");
+        back.setOnClickListener(v -> dialog.dismiss());
+        panel.addView(back,new LinearLayout.LayoutParams(-1,-2));
+        dialog.setContentView(panel);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
         dialog.show();
+        dialog.getWindow().setLayout(Math.min(UiKit.dp(c,420),
+                (int)(c.getResources().getDisplayMetrics().widthPixels*.92f)),-2);
     }
 
     static LinearLayout course(Context c, int current, int played, String[] revealed, Runnable refresh) {
@@ -82,14 +122,7 @@ final class DxArt {
         LinearLayout header = row(c);
         header.addView(image(c, "UI_DNM_Selector_Text_03", "随机段位认定", 98, 44));
         header.addView(new android.view.View(c), new LinearLayout.LayoutParams(0, 1, 1));
-        int id = partner(c);
-        LinearLayout picker = row(c);
-        picker.addView(image(c, PARTNERS[id], null, 40, 40));
-        picker.addView(UiKit.text(c, "选择搭档", 14, UiKit.ACCENT, true));
-        picker.setContentDescription("选择搭档，当前" + PARTNER_LABELS[id]);
-        picker.setFocusable(true);
-        picker.setOnClickListener(v -> selectPartner(c, refresh));
-        header.addView(picker);
+        header.addView(partnerPicker(c, refresh));
         panel.addView(header);
         LinearLayout slots = row(c);
         slots.setGravity(Gravity.CENTER);
@@ -129,7 +162,7 @@ final class DxArt {
         row.setBackground(UiKit.rounded(0xEB193B63, UiKit.dp(c, 12)));
         int pad = UiKit.dp(c, 5);
         row.setPadding(pad, 0, pad, 0);
-        row.addView(image(c, PARTNERS[partner], PARTNER_LABELS[partner], 32, 32));
+        row.addView(image(c, PARTNERS[partner], null, 32, 32));
         row.addView(image(c, "UI_RSL_Text_TRACK", "Track", 60, 22));
         row.addView(UiKit.text(c, " " + index + " / " + total, 15, 0xFFFFFFFF, true));
         return row;

@@ -2,7 +2,7 @@
 /**
  * 把联机大厅注入到 AstroDX 官方 APK 里，产出一个可安装的 APK。
  *
- *   node tools/patch-apk.mjs --apk <base.apk.1> --link-version 19
+ *   node tools/patch-apk.mjs --apk <base.apk.1> --link-version 20
  *
  * 做四件事（不碰任何游戏代码）：
  *   1. apktool 解包（保留原始 dex / 资源，只反编译清单）
@@ -31,7 +31,7 @@ if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || end
     endpoint.pathname !== '/' || endpoint.search || endpoint.hash) fail('请指定 HTTP(S) 根地址');
 const serverUrl = endpoint.origin;
 const label = escapeXml(args.label || 'AstroDX 联机版');
-const linkVersion = Number(args['link-version'] || 19);
+const linkVersion = Number(args['link-version'] || 20);
 if (!Number.isSafeInteger(linkVersion) || linkVersion < 8 || linkVersion > 1000000) {
   fail('--link-version 必须为 8 到 1000000 的整数');
 }

@@ -320,7 +320,9 @@ final class LinkActivity extends ContextThemeWrapper {
         heading.addView(exit);
         Button appearance = UiKit.ghost(this, "界面设置");
         appearance.setOnClickListener(view -> GameUi.edit(this, this::render));
-        heading.addView(appearance);
+        LinearLayout.LayoutParams settingsParams = new LinearLayout.LayoutParams(-2,-2);
+        settingsParams.leftMargin = UiKit.dp(this,6);
+        heading.addView(appearance,settingsParams);
         root.addView(heading);
         UiKit.gap(this, root, 10);
         profile = new LinearLayout(this);
@@ -694,9 +696,6 @@ final class LinkActivity extends ContextThemeWrapper {
                 return;
             }
             content.addView(roomEntryCard());
-            Button partner = UiKit.ghost(this, "搭档 · " + DxArt.PARTNER_LABELS[DxArt.partner(this)]);
-            partner.setOnClickListener(v -> DxArt.selectPartner(this, this::render));
-            content.addView(partner);
             if (roomOptionsOpen) content.addView(roomModeCard());
             return;
         }
@@ -1060,11 +1059,7 @@ final class LinkActivity extends ContextThemeWrapper {
     }
 
     private void styleDanOption(Button view, boolean invite) {
-        GradientDrawable tile = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                invite ? new int[]{0xff7eda16,0xff41850a,0xff216111} : new int[]{0xffa777d6,0xff7241a1,0xff562a7f});
-        tile.setStroke(UiKit.dp(this, 2), invite ? 0xff307800 : 0xff61278c);
-        tile.setCornerRadius(UiKit.dp(this, 7));
-        view.setBackground(tile);
+        view.setBackground(UiKit.surface(this, invite ? 0xff128050 : 0xff7640bf, false, 18));
         danActionArt(view, invite ? "UI_CMN_Btn_CallFriends" : "UI_CMN_Btn_Option", true);
         view.setTextColor(0xffffffff);
         view.setShadowLayer(2, 0, 1, 0xff22334a);
@@ -1230,7 +1225,14 @@ final class LinkActivity extends ContextThemeWrapper {
 
     private LinearLayout roomEntryCard() {
         LinearLayout card = UiKit.card(this);
-        card.addView(UiKit.text(this, "联机房间", 16, UiKit.TEXT, true));
+        LinearLayout titleRow = DxArt.row(this);
+        titleRow.addView(UiKit.text(this, "联机房间", 19, UiKit.TEXT, true),
+                new LinearLayout.LayoutParams(0,-2,1));
+        titleRow.addView(DxArt.partnerPicker(this, () -> {
+            roomCodeDraft = roomInput.getText().toString();
+            render();
+        }));
+        card.addView(titleRow);
         UiKit.gap(this, card, 8);
 
         roomInput = UiKit.input(this, "房间号");
@@ -1258,7 +1260,7 @@ final class LinkActivity extends ContextThemeWrapper {
             }
         });
 
-        Button create = UiKit.ghost(this, store.randomFilter == null ? "建房" : "建随机房");
+        Button create = UiKit.button(this, store.randomFilter == null ? "创建房间" : "建随机房", 0xff007c79);
         create.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         create.setOnClickListener(new View.OnClickListener() {
             @Override
