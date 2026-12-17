@@ -41,7 +41,25 @@ export function parseMaidata(text) {
     if (/^lv_\d$/.test(key)) ids.push(Number(key.slice(3)));
     if (/^inote_\d$/.test(key)) ids.push(Number(key.slice(6)));
   }
-  const base = ids.includes(1) ? 1 : 2;
+  // Six-slot legacy packs start with Beginner, followed by Basic through Re:Master.
+  const base = ids.includes(1) && !ids.includes(6) ? 1 : 2;
+  meta.noteHashes = {};
+  const source = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  const fields = [...source.matchAll(/^[ \t]*&([a-z0-9_]+)[ \t]*=/gim)];
+  const seen = new Set();
+  for (const [i, field] of fields.entries()) {
+    const match = /^inote_(\d)$/i.exec(field[1]);
+    if (!match) continue;
+    const name = DIFF_NAMES[Number(match[1]) - base];
+    if (!name) continue;
+    if (seen.has(name)) { delete meta.noteHashes[name]; continue; }
+    seen.add(name);
+    let notes = source.slice(field.index + field[0].length, fields[i+1]?.index)
+      .replace(/\|\|[^\n]*/g, '').replace(/[ \t\n]+/g, '');
+    if (!notes.includes(',')) continue;
+    if (!notes.startsWith('(')) notes = '(' + (source.match(/^[ \t]*&wholebpm[ \t]*=[ \t]*([0-9.]+)/im)?.[1] || '') + ')' + notes;
+    meta.noteHashes[name] = chartContentHash(notes.replace(/\(([0-9]+)\.0+\)/g,'($1)'));
+  }
 
   for (const [key, value] of lines) {
     if (key === 'title') meta.title = meta.title || value;
@@ -63,6 +81,15 @@ export function parseMaidata(text) {
     present: Boolean(meta.marks[name]) || Boolean(meta.levels[name]),
     hasNotes: Boolean(meta.marks[name]),
   })).filter((diff) => diff.present);
+  // New packs group Utage with each release, including two-player charts on slots 2/3.
+  meta.utage = lines.some(([key, value]) => (key === 'genreid' && value === '107')
+    || (key === 'genre' && value === '宴会場')) || (ids.includes(7) && !meta.difficulties.length);
+  if (meta.utage && !meta.difficulties.length && ids.includes(7)) {
+    const level = lines.find(([key]) => key === 'lv_7')?.[1] || null;
+    // link.28 uses the remaster selection key for a single Utage slot.
+    meta.difficulties.push({ index: 4, name: 'remaster', label: '宴谱', level,
+      present: true, hasNotes: lines.some(([key]) => key === 'inote_7') });
+  }
   delete meta.marks;
   return meta;
 }
@@ -82,7 +109,7 @@ function makeId(rel, prefix) {
   return createHash('sha1').update(`${rel.toLowerCase()}#${prefix.toLowerCase()}`).digest('hex').slice(0, 12);
 }
 
-function chartContentHash(text) {
+export function chartContentHash(text) {
   return createHash('sha256').update(text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim()).digest('hex');
 }
 
@@ -127,10 +154,13 @@ class BufferCache {
 export class Library {
   constructor(root, options = {}) {
     this.root = root;
+    const index = join(root,'.pack-index.json');
+    this.pack = existsSync(index) ? JSON.parse(readFileSync(index,'utf8')) : null;
     // pv.mp4 是 BGA 背景视频，动辄十几 MB，且完全不影响判定 —— 默认不下发，加速换谱
     this.includeVideo = Boolean(options.includeVideo);
     this.skipPattern = /(^|\/)(pv|bgm?video)\.(mp4|webm|mov)$/i;
     this.charts = new Map();
+    this.publicIds = new Map();
     this.packageCache = new BufferCache(96 * 1024 * 1024, 64);
     this.coverCache = new BufferCache(24 * 1024 * 1024, 400);
     this.scannedAt = 0;
@@ -139,6 +169,7 @@ export class Library {
   scan() {
     if (!existsSync(this.root)) mkdirSync(this.root, { recursive: true });
     this.charts.clear();
+    this.publicIds.clear();
     this.packageCache.clear();
     this.coverCache.clear();
 
@@ -179,6 +210,7 @@ export class Library {
     this.charts.set(id, {
       id,
       source: rel,
+      utage: meta.utage || /utage/i.test(rel),
       dir,
       prefix: '',
       archive: null,
@@ -186,7 +218,7 @@ export class Library {
       title: meta.title || basename(dir),
       artist: meta.artist || '',
       contentHash: chartContentHash(chartText),
-      difficulties: meta.difficulties,
+      noteHashes: meta.noteHashes, difficulties: meta.difficulties,
       audio,
       playable: Boolean(meta.title && audio),
       folder: `[ADXLINK]${id}`,
@@ -230,9 +262,18 @@ export class Library {
           console.warn(`[library] 读 maidata 失败 ${prefix}: ${error.message}`);
           continue;
         }
-        const id = makeId(rel, prefix);
+        const rawId = makeId(rel, prefix);
+        const id = this.pack?.aliases?.[rawId] || rawId;
+        if (this.pack && this.charts.has(id)) throw new Error('Duplicate chart ID: '+id);
+        if (!meta.title && this.pack?.titles?.[rawId]) meta.title = this.pack.titles[rawId];
+        const utage = meta.utage || !!this.pack?.ratings?.[id]?.utage || /utage/i.test(basename(file));
+        // Some clients treat a legacy ID as Utage even after a pack upgrade.
+        // Use the new file ID for browsing only. Keep the stored score key stable.
+        const publicId = !utage && this.pack?.useRawIds?.includes(id) ? rawId : id;
+        if (publicId !== id) this.publicIds.set(publicId, id);
         this.charts.set(id, {
           id,
+          publicId, utage,
           source: basename(file).replace(/\.(adx|zip)$/i, ''),
           dir: null,
           prefix,
@@ -241,7 +282,7 @@ export class Library {
           title: meta.title || basename(prefix),
           artist: meta.artist || '',
           contentHash,
-          difficulties: meta.difficulties,
+          noteHashes: meta.noteHashes, difficulties: meta.difficulties,
           audio,
           playable: Boolean(meta.title && audio),
           folder: `[ADXLINK]${id}`,
@@ -256,17 +297,19 @@ export class Library {
     return [...this.charts.values()]
       .filter((chart) => chart.playable)
       .map((chart) => ({
-        id: chart.id,
+        id: chart.publicId || chart.id,
         title: chart.title,
         artist: chart.artist,
-        source: chart.source,
+        // Existing clients filter on "utage" in source, not a separate flag.
+        source: chart.utage && !/utage/i.test(chart.source) ? chart.source + ' · UTAGE' : chart.source,
+        utage: chart.utage,
         difficulties: chart.difficulties,
       }))
       .sort((a, b) => a.title.localeCompare(b.title, 'zh-Hans-CN'));
   }
 
   get(id) {
-    return this.charts.get(id) || null;
+    return this.charts.get(this.publicIds.get(id) || id) || null;
   }
 
   /** 打包成 zip（条目为「谱面文件夹内的相对路径」），带缓存 */

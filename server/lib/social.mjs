@@ -1,5 +1,5 @@
 import { createHash, randomBytes, scrypt as deriveKey, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
@@ -9,6 +9,42 @@ const scrypt = promisify(deriveKey);
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 const onlineWindow = 45_000;
 const sessionAge = 30 * 86400_000;
+
+// Only index fingerprints from the current catalog and trusted previous downloads.
+// Legacy files do not appear in the download list, rooms or random song pool.
+function scoreIndex(catalog, metadata, legacy = []) {
+  const byHash = new Map(), byNotes = new Map(), aliases = new Map(), current = new Map();
+  function add(map, key, row) {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(row);
+  }
+  function register(chart, file, reported, difficulty) {
+    const noteHash = file.noteHashes?.[reported];
+    const entry = { id:chart.id, title:chart.title, contentHash:file.contentHash, noteHash, reported, difficulty };
+    add(byHash, file.contentHash, entry);
+    if (noteHash) {
+      add(byNotes, reported + ':' + noteHash, entry);
+      if (reported !== difficulty) add(byNotes, difficulty + ':' + noteHash, entry);
+    }
+  }
+  for (const chart of catalog) {
+    if (chart.community || chart.utage || !chart.contentHash || !chart.playable || metadata[chart.id]?.utage) continue;
+    current.set(chart.id, chart);
+    for (const { name } of chart.difficulties) register(chart, chart, name, name);
+  }
+  // Old five-slot files include Beginner. Clients count from slot 1 when slot 6 is absent.
+  const shifted = new Map([['advanced','basic'],['expert','advanced'],['master','expert'],['remaster','master']]);
+  for (const file of legacy) {
+    const chart = current.get(file.id);
+    if (!chart || (file.previous !== file.id && current.has(file.previous))) continue;
+    if (file.previous !== file.id) aliases.set(file.previous, file.id);
+    for (const reported of Object.keys(file.noteHashes)) {
+      const difficulty = file.beginner ? shifted.get(reported) : reported;
+      if (chart.difficulties.some(d => d.name === difficulty)) register(chart, file, reported, difficulty);
+    }
+  }
+  return { byHash, byNotes, aliases };
+}
 
 export class SocialError extends Error {
   constructor(status, reason) {
@@ -26,6 +62,14 @@ export class Social {
     this.authWork = 0;
     try { this.metadata = JSON.parse(readFileSync(join(dataDir, 'rating-charts.json'), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; this.metadata = {}; }
+    // Optional local supplement. Keep operator-defined values.
+    const supplement = join(dataDir, 'rating-supplement.json');
+    if (existsSync(supplement)) {
+      const extra = JSON.parse(readFileSync(supplement, 'utf8'));
+      for (const [id, values] of Object.entries(extra)) {
+        this.metadata[id] = { ...values, ...this.metadata[id] };
+      }
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS accounts (
@@ -175,11 +219,21 @@ export class Social {
     return { token: result.seat.token, state: room.serialize(result.seat) };
   }
 
+  configurePack(library, file = join(library.root, '.legacy-scores.json')) {
+    for (const [id, row] of Object.entries(library.pack?.ratings || {})) {
+      const chart = library.get(id);
+      if (chart) this.metadata[id] = { ...this.metadata[id], ...row, utage: !!(chart.utage || row.utage) };
+    }
+    const legacy = library.pack && existsSync(file) ? JSON.parse(readFileSync(file,'utf8')) : [];
+    this.scoreIndex = scoreIndex(library.charts.values(), this.metadata, legacy);
+  }
+
   scoredRows(handle) {
     const rows = this.db.prepare(`SELECT * FROM scores WHERE handle = ? ORDER BY played_at DESC`).all(handle);
     return rows.map((row) => {
-      const metadata = this.metadata[row.chart_id];
-      return { ...row, constant: metadata?.[row.difficulty] ?? null };
+      const id = this.scoreIndex?.aliases.get(row.chart_id) ?? row.chart_id;
+      const metadata = this.metadata[id];
+      return { ...row, chart_id:id, constant: metadata?.utage ? null : metadata?.[row.difficulty] ?? null };
     });
   }
 
@@ -196,49 +250,57 @@ export class Social {
 
   importScores(user, records, catalog) {
     if (!Array.isArray(records) || records.length > 500) throw new SocialError(400, '成绩列表无效');
-    const normalize = (value) => String(value || '').normalize('NFKC').trim().toLowerCase();
-    const byTitle = new Map();
-    const byHash = new Map();
-    const rankable = catalog.filter((chart) => chart.playable && !this.metadata[chart.id]?.utage);
-    for (const chart of rankable) {
-      for (const [index, key] of [[byTitle, normalize(chart.title)], [byHash, chart.contentHash]]) {
-        if (!key) continue;
-        const group = index.get(key) || [];
-        group.push(chart);
-        index.set(key, group);
-      }
-    }
+    // An unverified name/artist match must never promote a custom chart into B50.
+    const { byHash, byNotes } = catalog ? scoreIndex(catalog, this.metadata) : this.scoreIndex;
+    const isCustom = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='community_charts'").get()
+      ? this.db.prepare('SELECT 1 FROM community_charts WHERE id=?') : null;
     const upsert = this.db.prepare(`INSERT INTO scores VALUES (?,?,?,?,?,?,?,?,0)
       ON CONFLICT(handle, round_key) DO UPDATE SET played_at=excluded.played_at, achievement=excluded.achievement,
         dx_score=excluded.dx_score WHERE excluded.achievement > scores.achievement
         OR (excluded.achievement = scores.achievement AND excluded.dx_score > scores.dx_score)`);
     const now = Date.now();
     let updated = 0;
-    let matched = 0;
+    let matched = 0, matchedByNotes = 0, missingConstant = 0, unknownChart = 0;
     this.db.exec('BEGIN');
     try {
       for (const record of records) {
         if (!record || !Number.isFinite(record.achievement) || record.achievement <= 0 || record.achievement > 101
           || !Number.isSafeInteger(record.dxScore) || record.dxScore < 0 || record.dxScore > 1000000) continue;
-        const byExactContent = byHash.get(record.contentHash);
-        let candidates = byExactContent || byTitle.get(normalize(record.title)) || [];
-        candidates = candidates.filter((chart) => Number.isFinite(this.metadata[chart.id]?.[record.difficulty])
-          && chart.difficulties.some((diff) => diff.name === record.difficulty));
-        if (!byExactContent) {
-          if (!record.artist || !record.level) continue;
-          candidates = candidates.filter((chart) => normalize(chart.artist) === normalize(record.artist)
-            && chart.difficulties.some((diff) => diff.name === record.difficulty && normalize(diff.level) === normalize(record.level)));
+        if (record.community || typeof record.contentHash !== "string" || !/^[a-f0-9]{64}$/.test(record.contentHash)) continue;
+        if (isCustom?.get(record.contentHash)) continue;
+        // Never use the uploaded title, artist, level or rating as evidence.
+        // Older clients send only the full chart hash.
+        const exact = byHash.get(record.contentHash);
+        const hasNotes = typeof record.noteHash === 'string' && /^[a-f0-9]{64}$/.test(record.noteHash);
+        if (typeof record.difficulty !== 'string' || (record.noteHash != null && !hasNotes)) continue;
+        let candidates = exact
+          ? exact.filter(c => (c.reported === record.difficulty || (hasNotes && c.difficulty === record.difficulty))
+              && (!hasNotes || c.noteHash === record.noteHash))
+          : hasNotes ? (byNotes.get(record.difficulty + ':' + record.noteHash) || []) : [];
+        if (!candidates.length) { unknownChart++; continue; }
+        // Two difficulties may share identical notes. Prefer the client's native slot.
+        if (exact && candidates.length > 1 && candidates.some(c => c.reported === record.difficulty))
+          candidates = candidates.filter(c => c.reported === record.difficulty);
+        if (candidates.length > 1) {
+          // Some archives include the same file twice under different escaped folder names.
+          const first = candidates[0];
+          if (!candidates.every(c => c.difficulty === first.difficulty && (c.id === first.id ||
+            (c.contentHash === first.contentHash && this.metadata[c.id]?.[c.difficulty] === this.metadata[first.id]?.[first.difficulty])))) {
+            unknownChart++; continue;
+          }
         }
-        if (candidates.length !== 1) continue;
-        const [chart] = candidates;
+        const chart = candidates.reduce((a,b) => a.id < b.id ? a : b);
+        const difficulty = chart.difficulty;
+        if (!Number.isFinite(this.metadata[chart.id]?.[difficulty])) { missingConstant++; continue; }
+        if (!exact) matchedByNotes++;
         matched++;
-        updated += upsert.run(user.handle, `local:${chart.id}:${record.difficulty}`, now, chart.id, chart.title,
-          record.difficulty, record.achievement, record.dxScore).changes;
+        updated += upsert.run(user.handle, `local:${chart.id}:${difficulty}`, now, chart.id, chart.title,
+          difficulty, record.achievement, record.dxScore).changes;
       }
-      const rating = bestRating(this.scoredRows(user.handle)).total;
+      const { total: rating, charts } = bestRating(this.scoredRows(user.handle));
       this.db.prepare('UPDATE accounts SET rating = ? WHERE handle = ?').run(rating, user.handle);
       this.db.exec('COMMIT');
-      return { matched, updated, skipped: records.length - matched, rating };
+      return { matched, updated, skipped: records.length - matched, rating, bestCount: charts.length, matchedByNotes, missingConstant, unknownChart };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;

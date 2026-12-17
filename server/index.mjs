@@ -17,10 +17,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'no
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decodeCache, findRecord } from './lib/cache.mjs';
+import { Community } from './lib/community.mjs';
 import { Library } from './lib/library.mjs';
 import { RoomManager } from './lib/room.mjs';
 import { MacroStore } from './lib/macro.mjs';
 import { Social, SocialError } from './lib/social.mjs';
+import { startRatings } from './lib/auto-ratings.mjs';
 import { randomFilter, randomPool } from './lib/random-songs.mjs';
 import { DAN_SONGS, danById, danJudgements } from './lib/dan.mjs';
 
@@ -56,6 +58,9 @@ const macro = new MacroStore(DATA_DIR);
 mkdirSync(DATA_DIR, { recursive: true });
 const social = new Social(DATA_DIR, rooms);
 const chartCount = library.scan();
+social.configurePack(library);
+startRatings(library, social, DATA_DIR);
+const community = new Community(DATA_DIR, social.db, library);
 console.log(`[adxlink] 曲库 ${CHARTS_DIR} → ${chartCount} 个谱面包`);
 
 // 5 秒扫一次：掉线/准备超时/对局卡死都要尽快关房，不能等玩家自己发现
@@ -74,6 +79,13 @@ const server = createServer(async (req, res) => {
     const secure = req.headers['x-adx-secure'] === 'on';
     const accountToken = secure ? (req.headers.authorization || '').replace(/^Bearer /, '') : '';
     const account = social.user(accountToken);
+    if (path === '/api/community' && req.method === 'GET') return json(res, 200, community.list(url.searchParams));
+    if (path === '/api/community' && req.method === 'POST') {
+      if (!secure || !account) return fail(res, 401, '请先登录联机账号');
+      return json(res, 201, await community.upload(req, account));
+    }
+    const shared = path.match(/^\/api\/community\/([0-9a-f]{64})$/);
+    if (shared && req.method === 'GET') return community.download(shared[1], res);
     if (path.startsWith('/api/social/') && req.method === 'POST' && secure) {
       const body = (await readJson(req)) || {};
       if (path === '/api/social/register' || path === '/api/social/login') {
@@ -90,7 +102,7 @@ const server = createServer(async (req, res) => {
         case '/api/social/invite': return json(res, 200, social.invite(account, body.target, room, seat));
         case '/api/social/invite/reply': return json(res, 200, social.answerInvite(account, String(body.code || ''), body.accept === true));
         case '/api/social/history': return json(res, 200, social.history(account, body));
-        case '/api/social/import-scores': return json(res, 200, social.importScores(account, body.records, [...library.charts.values()]));
+        case '/api/social/import-scores': return json(res, 200, social.importScores(account, body.records));
         default: return fail(res, 404, 'not_found');
       }
     }
@@ -477,8 +489,10 @@ const server = createServer(async (req, res) => {
       const buffer = Buffer.concat(chunks);
       if (buffer.length === 0) return fail(res, 400, 'empty');
       mkdirSync(CHARTS_DIR, { recursive: true });
+      if (library.pack && existsSync(join(CHARTS_DIR,name))) return fail(res,409,'pack_exists');
       writeFileSync(join(CHARTS_DIR, name), buffer);
       const count = library.scan();
+      social.configurePack(library);
       console.log(`[adxlink] 上传 ${name}（${(buffer.length / 1048576).toFixed(1)}MB）→ 曲库 ${count}`);
       return json(res, 200, { ok: true, charts: library.list() });
     }
@@ -486,6 +500,7 @@ const server = createServer(async (req, res) => {
     if (path === '/api/admin/rescan' && req.method === 'POST') {
       if (!ADMIN_TOKEN || url.searchParams.get('token') !== ADMIN_TOKEN) return fail(res, 403, 'bad_admin_token');
       const count = library.scan();
+      social.configurePack(library);
       return json(res, 200, { ok: true, charts: library.list(), count });
     }
 

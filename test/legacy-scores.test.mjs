@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Social } from '../server/lib/social.mjs';
+import { chartContentHash, parseMaidata } from '../server/lib/library.mjs';
+
+test('legacy Master and current Master keep one best score without changing downloads', t => {
+  const root=mkdtempSync(join(tmpdir(),'link-scores-'));
+  const social=new Social(root,new Map());
+  t.after(()=>{social.db.close();rmSync(root,{recursive:true,force:true});});
+  social.db.exec("INSERT INTO accounts VALUES ('test','test','','',0)");
+  const old='&lv_1=1\n&lv_5=12\n&inote_5=(120){4}1,2,3,4,E';
+  const current='&title=Test\n&lv_5=12.4\n&inote_5=(120){4}1,2,3,4,5,E';
+  const c={id:'current',playable:true,contentHash:chartContentHash(current),...parseMaidata(current)};
+  const lib={root,pack:{ratings:{current:{master:12.4}}},charts:new Map([[c.id,c]]),get:id=>lib.charts.get(id)};
+  const file={id:c.id,previous:'old',beginner:true,contentHash:chartContentHash(old),noteHashes:parseMaidata(old).noteHashes};
+  writeFileSync(join(root,'.legacy-scores.json'),JSON.stringify([file]));
+  social.configurePack(lib);
+  const submit=record=>social.importScores({handle:'test'},[{achievement:100,dxScore:123,...record}]);
+  const previous={contentHash:file.contentHash,difficulty:'remaster',noteHash:file.noteHashes.remaster};
+  assert.equal(submit(previous).matched,1);
+  assert.equal(submit({...previous,noteHash:c.noteHashes.master}).matched,0);
+  assert.equal(submit({...previous,contentHash:chartContentHash('renamed')}).matchedByNotes,1);
+  const retry=submit({contentHash:c.contentHash,difficulty:'master',achievement:90});
+  assert.equal(retry.updated,0);
+  assert.equal(retry.bestCount,1);
+  const scores=social.scoredRows('test');
+  assert.equal(scores.length,1);
+  assert.equal(scores[0].difficulty,'master');
+  assert.equal(scores[0].achievement,100);
+  assert.equal(scores[0].constant,12.4);
+  assert.equal(lib.charts.size,1);
+});

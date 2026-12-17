@@ -3,6 +3,17 @@
 /dist/
 /work/
 /updates/
+/.env
+*.adx
+*.sqlite-*
+*.tar.gz
+**/.pack-index.json
+**/.legacy-scores.json
+**/.auto-ratings.json*
+**/auto-ratings.json*
+**/rating-charts.json
+**/rating-supplement.json
+**/community/
 /tools/keystore/
 /tools/android-*/
 /client/assets/**/*.png
